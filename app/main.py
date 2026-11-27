@@ -6,17 +6,18 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from . import db, inventory, scanner, versioning
+from . import __version__, db, inventory, scanner, versioning
 
 
 @asynccontextmanager
@@ -25,7 +26,7 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title="工程图纸文件管理", lifespan=lifespan)
+app = FastAPI(title="工程图纸文件管理", version=__version__, lifespan=lifespan)
 
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -90,6 +91,11 @@ class FolderAssignReq(BaseModel):
 class OpenReq(BaseModel):
     path: str
     select: bool = False  # True=在资源管理器中定位文件，False=直接打开
+
+
+@app.get("/api/version")
+def app_version():
+    return {"version": __version__}
 
 
 @app.post("/api/scan")
@@ -192,11 +198,15 @@ def _match_score(hay: str, tokens) -> int:
 
 
 @app.get("/api/search")
-def search(q: str, project: int = 1):
+def search(q: str, project: int = 1, scope: Literal["all", "volumes", "drawings"] = "all",
+           root: str | None = None):
     tokens = [t for t in re.split(r"\s+", q.strip()) if t]
     if not tokens:
         return {"q": q, "entry_groups": [], "loose_files": [], "volume_hits": []}
-    pf = db.project_filter(project)
+    filters = f"({db.project_filter(project)})"
+    if root is not None:
+        filters += " AND v.scan_root = :root"
+    params = {"pid": project, "root": root}
     with db.connect() as conn:
         entry_rows = [dict(r) for r in conn.execute(
             f"""SELECT e.id, e.seq, e.drawing_no, e.title, e.rev, e.page,
@@ -204,7 +214,7 @@ def search(q: str, project: int = 1):
                       v.title AS volume_title, v.date_tag, v.rev_tag, v.scanned_at,
                       v.project
                FROM entries e JOIN volumes v ON v.id=e.volume_id
-               WHERE ({pf})""", {"pid": project}).fetchall()]
+               WHERE {filters}""", params).fetchall()] if scope != "volumes" else []
         for r in entry_rows:
             r["files"] = [dict(f) for f in conn.execute(
                 "SELECT id, filename, path, ext, size, mtime FROM files WHERE matched_entry_id=?",
@@ -214,14 +224,13 @@ def search(q: str, project: int = 1):
                       v.folder_name, v.folder_path, v.code, v.title AS volume_title,
                       v.date_tag, v.rev_tag, v.project
                FROM files f JOIN volumes v ON v.id=f.volume_id
-               WHERE ({pf}) AND f.matched_entry_id IS NULL AND f.filename <> v.ml_file""",
-            {"pid": project}).fetchall()]
+               WHERE {filters} AND f.matched_entry_id IS NULL AND f.filename <> v.ml_file""",
+            params).fetchall()] if scope != "volumes" else []
         volume_rows = [dict(r) for r in conn.execute(
             f"""SELECT id, folder_name, folder_path, code, title, date_tag, rev_tag,
                       project, parse_status, ml_file, ml_raw_text
-               FROM volumes
-               WHERE ({db.project_filter(project, alias='volumes')})""",
-            {"pid": project}).fetchall()]
+               FROM volumes v
+               WHERE {filters}""", params).fetchall()] if scope != "drawings" else []
         for r in volume_rows:
             r["entry_count"] = conn.execute(
                 "SELECT COUNT(*) FROM entries WHERE volume_id=?", (r["id"],)).fetchone()[0]
@@ -247,17 +256,17 @@ def search(q: str, project: int = 1):
     matched_entries = pick(
         entry_rows,
         lambda r: _haystack(r["drawing_no"], r["title"]),
-        lambda r: _haystack(r["folder_name"], r["folder_path"], r["code"],
+        lambda r: "" if scope == "drawings" else _haystack(r["folder_name"], r["folder_path"], r["code"],
                             r["volume_title"], r["project"]))
     loose_files = pick(
         all_files,
         lambda r: _haystack(r["filename"]),
-        lambda r: _haystack(r["folder_name"], r["folder_path"], r["code"],
+        lambda r: "" if scope == "drawings" else _haystack(r["folder_name"], r["folder_path"], r["code"],
                             r["volume_title"], r["project"]))
     volume_hits = pick(
         volume_rows,
         lambda r: _haystack(r["folder_name"], r["title"], r["code"], r["project"], r["rev_tag"]),
-        lambda r: _haystack(r["ml_raw_text"]))
+        lambda r: "" if scope == "volumes" else _haystack(r["ml_raw_text"]))
     for r in volume_hits:
         r.pop("ml_raw_text", None)
         if r.get("ml_file"):
@@ -266,6 +275,18 @@ def search(q: str, project: int = 1):
     loose_files = [f for f in loose_files if f["id"] not in attached]
     return {"q": q, "entry_groups": versioning.group_entry_hits(matched_entries),
             "loose_files": loose_files, "volume_hits": volume_hits}
+
+
+@app.get("/api/search/libraries")
+def search_libraries(project: int = 1):
+    """列出当前项目有索引记录的导入根目录，沿用册列表的自定义名称。"""
+    pf = db.project_filter(project)
+    with closing(db.connect()) as conn:
+        return [dict(r) for r in conn.execute(
+            f"""SELECT DISTINCT v.scan_root AS root, n.name
+                FROM volumes v LEFT JOIN folder_names n ON n.scan_root = v.scan_root
+                WHERE ({pf}) AND v.scan_root IS NOT NULL AND v.scan_root <> ''
+                ORDER BY v.scan_root""", {"pid": project})]
 
 
 @app.get("/api/folders")
@@ -420,6 +441,97 @@ def list_ignored():
             "SELECT folder_path, folder_name, scan_root FROM ignored_volumes ORDER BY folder_name"
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+class ManualEntryReq(BaseModel):
+    drawing_no: str = Field(min_length=1, max_length=200)
+    seq: str = Field(default="", max_length=100)
+    title: str = Field(default="", max_length=2000)
+    rev: str = Field(default="", max_length=100)
+    page: str = Field(default="", max_length=100)
+    remark: str = Field(default="", max_length=2000)
+
+
+class CorrectionRevisionReq(BaseModel):
+    revision: float
+
+
+class CorrectionReq(CorrectionRevisionReq):
+    title: str = Field(min_length=1, max_length=2000)
+    entries: list[ManualEntryReq] = Field(max_length=5000)
+
+
+@app.get("/api/volumes/{volume_id}/entries")
+def volume_entries(volume_id: int):
+    with closing(db.connect()) as conn, conn:
+        volume = conn.execute("SELECT * FROM volumes WHERE id=?", (volume_id,)).fetchone()
+        if not volume:
+            raise HTTPException(404, "该册不在索引中，请刷新册列表")
+        entries = [dict(r) for r in conn.execute(
+            "SELECT * FROM entries WHERE volume_id=? ORDER BY id", (volume_id,))]
+        return {"volume": dict(volume), "entries": entries,
+                "revision": volume["scanned_at"],
+                "files": [dict(r) for r in conn.execute(
+                    "SELECT filename, matched_entry_id FROM files WHERE volume_id=? ORDER BY filename",
+                    (volume_id,))]}
+
+
+@app.post("/api/volumes/{volume_id}/correction")
+def save_correction(volume_id: int, req: CorrectionReq):
+    """仅修改索引；独立保存人工目录，重扫及移除后恢复仍保留。"""
+    title = req.title.strip()
+    if not title:
+        raise HTTPException(400, "册名不能为空")
+    entries, seen = [], set()
+    for item in req.entries:
+        entry = {key: value.strip() for key, value in item.model_dump().items()}
+        no = versioning.normalize_no(entry["drawing_no"])
+        if not no:
+            raise HTTPException(400, "图号不能为空；不需要的行请删除")
+        if no in seen:
+            raise HTTPException(400, f"图号重复: {no}")
+        seen.add(no)
+        entry["drawing_no"] = no
+        entries.append(entry)
+    with closing(db.connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        volume = conn.execute("SELECT * FROM volumes WHERE id=?", (volume_id,)).fetchone()
+        if not volume:
+            raise HTTPException(404, "该册不在索引中，请刷新册列表")
+        if volume["scanned_at"] != req.revision:
+            raise HTTPException(409, "该册已被重扫或修改，请关闭编辑器并重新打开")
+        now = time.time()
+        conn.execute(
+            """INSERT INTO manual_corrections(folder_path,title,entries_json,updated_at)
+               VALUES(?,?,?,?) ON CONFLICT(folder_path) DO UPDATE SET
+               title=excluded.title, entries_json=excluded.entries_json, updated_at=excluded.updated_at""",
+            (volume["folder_path"], title, json.dumps(entries, ensure_ascii=False), now))
+        files = [dict(r) for r in conn.execute("SELECT * FROM files WHERE volume_id=?", (volume_id,))]
+        scanner.replace_volume_entries(conn, volume_id, entries, files, heal=False)
+        conn.execute(
+            """UPDATE volumes SET title=?,parse_method='manual',parse_status=?,
+               parse_error=NULL,scanned_at=? WHERE id=?""",
+            (title, "ok" if entries else "empty", now, volume_id))
+    return {"ok": True, "entries": len(entries)}
+
+
+@app.post("/api/volumes/{volume_id}/correction/reset")
+def reset_correction(volume_id: int, req: CorrectionRevisionReq):
+    """重新识别成功后才移除人工修正；扫描进行中不能同时恢复识别。"""
+    with _scan_lock:
+        if _scan_state["running"]:
+            raise HTTPException(409, "请等待扫描结束后恢复自动识别")
+        with closing(db.connect()) as conn:
+            volume = conn.execute("SELECT * FROM volumes WHERE id=?", (volume_id,)).fetchone()
+            if not volume:
+                raise HTTPException(404, "该册不在索引中，请刷新册列表")
+            try:
+                scanner.scan_volume(conn, volume["folder_path"], lambda _: None,
+                                    root=volume["scan_root"], reset_correction=True,
+                                    revision=req.revision)
+            except Exception as ex:
+                raise HTTPException(400, f"恢复识别失败，人工修正已保留: {ex}") from ex
+    return {"ok": True}
 
 
 @app.get("/api/versions")

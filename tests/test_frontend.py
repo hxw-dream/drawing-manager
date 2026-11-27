@@ -19,20 +19,22 @@ def browser_type_launch_args(browser_type_launch_args):
 
 
 def volume(code="D0401"):
-    return {"folder_path": f"C:/library/{code}", "folder_name": code, "scan_root": "C:/library",
+    return {"id": 1, "folder_path": f"C:/library/{code}", "folder_name": code, "scan_root": "C:/library",
             "title": "照明册", "code": code, "entry_count": 1, "file_count": 2, "parse_status": "ok"}
 
 
 def search_result(text):
     return {"entry_groups": [{"drawing_no": "F10001-D0401-01", "versions": [
         {"title": text, "folder_name": text, "folder_path": "C:/library", "files": []}]}],
-        "volume_hits": [], "loose_files": []}
+        "volume_hits": [{**volume(), "title": "图册：" + text}],
+        "loose_files": [{"filename": "散文件：" + text + ".pdf", "path": "C:/library/file.pdf"}]}
 
 
 @pytest.fixture()
 def ui(page):
     state = {"volumes": [], "ignored": [], "hold_search": False,
-             "searches": [], "pending": [], "restored": [], "errors": []}
+             "searches": [], "pending": [], "restored": [], "errors": [],
+             "entries": [], "saved": [], "save_error": None, "resets": []}
 
     def handle(route):
         request = route.request
@@ -52,10 +54,30 @@ def ui(page):
             result = {"running": False, "log": [], "report": None, "error": None, "last_root": None}
         elif path == "/api/folders":
             result = {}
+        elif path == "/api/search/libraries":
+            project = parse_qs(url.query)["project"][0]
+            result = [{"root": "C:/library", "name": "电气图纸"}] if project == "1" else []
         elif path == "/api/volumes":
             result = state["volumes"]
         elif path == "/api/volumes/ignored":
             result = state["ignored"]
+        elif path == "/api/volumes/1/entries":
+            result = {"volume": state["volumes"][0], "entries": state["entries"],
+                      "revision": 123, "files": [{"filename": "F10001-D0401-01.pdf"}]}
+        elif path == "/api/volumes/1/correction":
+            if state["save_error"]:
+                route.fulfill(status=400, json={"detail": state["save_error"]})
+                return
+            body = request.post_data_json
+            state["saved"].append(body)
+            state["entries"] = body["entries"]
+            state["volumes"][0].update(title=body["title"], parse_method="manual",
+                                       entry_count=len(body["entries"]), parse_status="ok")
+            result = {"ok": True}
+        elif path == "/api/volumes/1/correction/reset":
+            state["resets"].append(request.post_data_json)
+            state["volumes"][0].update(parse_method="text")
+            result = {"ok": True}
         elif path in ("/api/volumes/delete", "/api/folders/delete"):
             body = request.post_data_json
             removed = [v for v in state["volumes"] if
@@ -186,3 +208,112 @@ def test_blank_search_does_not_restore_cached_results(page, ui):
     page.locator('[data-view="search"]').click()
     expect(page.locator("#results")).not_to_contain_text("项目1的结果")
     assert len(ui["searches"]) == 1
+
+
+def test_search_scope_switch_requeries_and_remembers_choice(page, ui):
+    page.locator('#q').fill('照明')
+    page.locator('#searchBtn').click()
+    expect(page.locator('#results')).to_contain_text('图纸条目')
+    expect(page.locator('#results')).to_contain_text('散文件：')
+    expect(page.locator('#results')).not_to_contain_text('图册：')
+    page.locator('#searchScope').select_option('volumes')
+    expect(page.locator('#results')).to_contain_text('图册：')
+    expect(page.locator('#results')).not_to_contain_text('图纸条目')
+    expect(page.locator('#results')).not_to_contain_text('散文件：')
+    expect(page.locator('#sortbar')).to_be_hidden()
+    assert [q['scope'][0] for q in ui['searches']] == ['drawings', 'volumes']
+    page.locator('#projSel').select_option('2')
+    expect(page.locator('#results')).to_contain_text('项目2的结果')
+    assert ui['searches'][-1]['scope'] == ['volumes']
+    page.reload()
+    expect(page.locator('#searchScope')).to_have_value('volumes')
+    expect(page.locator('#q')).to_have_attribute('placeholder', '搜册名、卷册号… 如：供水系统 / D0920')
+
+
+def test_blank_scope_change_never_searches_whole_library(page, ui):
+    page.locator('#searchScope').select_option('volumes')
+    expect(page.locator('#results')).to_contain_text('请输入关键字')
+    assert not ui['searches']
+
+
+@pytest.mark.parametrize("filter_id, value", [("searchScope", "volumes"), ("searchLibrary", "C:/library")])
+def test_late_response_cannot_restore_previous_filter(page, ui, filter_id, value):
+    page.evaluate('''() => {
+        const fetch = window.fetch;
+        window.fetch = (url, opts = {}) => fetch(url, {...opts, signal: undefined});
+    }''')
+    ui['hold_search'] = True
+    page.locator('#q').fill('照明')
+    page.locator('#searchBtn').click()
+    wait_pending(page, ui, 1)
+    page.locator(f'#{filter_id}').select_option(value)
+    wait_pending(page, ui, 2)
+    ui['pending'][1].fulfill(json=search_result('图册新结果'))
+    expect(page.locator('#results')).to_contain_text('图册新结果')
+    with page.expect_response(lambda r: r.url == ui['pending'][0].request.url):
+        ui['pending'][0].fulfill(json=search_result('图纸旧结果'))
+    page.wait_for_timeout(50)
+    expect(page.locator('#results')).not_to_contain_text('图纸旧结果')
+    if filter_id == 'searchLibrary':
+        assert ui['searches'][-1]['root'] == [value]
+        page.locator('#projSel').select_option('2')
+        wait_pending(page, ui, 3)
+        assert 'root' not in ui['searches'][-1]
+        expect(page.locator('#searchLibrary option')).to_have_count(1)
+        ui['pending'][2].fulfill(json=search_result('其他项目结果'))
+        expect(page.locator('#results')).to_contain_text('其他项目结果')
+    else:
+        expect(page.locator('#sortbar')).to_be_hidden()
+
+
+def open_editor(page, ui):
+    ui["volumes"] = [volume()]
+    page.locator('[data-view="volumes"]').click()
+    page.locator(".volcard").click()
+    page.locator(".vol-edit").click()
+    expect(page.locator("dialog")).to_be_visible()
+
+
+def test_manual_entry_add_delete_save(page, ui):
+    open_editor(page, ui)
+    page.locator("#entry-volume-title").fill("人工照明册")
+    page.locator('[data-field="drawing_no"]').fill("F10001-D0401-01")
+    page.locator('[data-field="title"]').fill("12号泵照明")
+    page.locator("#entry-add").click()
+    expect(page.locator("dialog tbody tr")).to_have_count(2)
+    page.locator(".entry-remove").last.click()
+    page.locator("#entry-save").click()
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator("#vol-results")).to_contain_text("已人工修正")
+    assert ui["saved"][0]["entries"][0]["title"] == "12号泵照明"
+    assert ui["saved"][0]["revision"] == 123
+
+
+def test_manual_save_error_preserves_input_and_cancel_discards(page, ui):
+    open_editor(page, ui)
+    ui["save_error"] = "图号重复"
+    page.locator('[data-field="drawing_no"]').fill("F10001-D0401-01")
+    page.locator('[data-field="title"]').fill("尚未保存的修正")
+    page.locator("#entry-save").click()
+    expect(page.locator("#entry-error")).to_have_text("图号重复")
+    expect(page.locator('[data-field="title"]')).to_have_value("尚未保存的修正")
+    page.locator("#entry-cancel").click()
+    expect(page.locator("dialog")).to_have_count(0)
+    assert not ui["saved"]
+
+
+def test_manual_restore_automatic_and_escape_close(page, ui):
+    ui["volumes"] = [{**volume(), "parse_method": "manual"}]
+    ui["entries"] = [{"drawing_no": "F10001-D0401-01", "title": "照明"}]
+    page.locator('[data-view="volumes"]').click()
+    page.locator(".volcard").click()
+    page.locator(".vol-edit").click()
+    expect(page.locator("dialog")).to_be_visible()
+    page.locator("#entry-reset").click()
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator("#vol-results")).not_to_contain_text("已人工修正")
+    assert ui["resets"] == [{"revision": 123}]
+    page.locator(".vol-edit").click()
+    expect(page.locator("dialog")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog")).to_have_count(0)

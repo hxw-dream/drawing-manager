@@ -24,7 +24,7 @@ a = Analysis(
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
-    excludes=["tkinter", "matplotlib"],
+    excludes=["tkinter", "matplotlib", "pytest", "playwright"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

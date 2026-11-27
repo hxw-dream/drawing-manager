@@ -23,18 +23,29 @@ DATE_RE = re.compile(r"(20\d{2})[.\-/年](\d{1,2})(?:[.\-/月](\d{1,2}))日?")
 
 def parse_folder_name(name: str):
     """D0401【综合办公楼照明施工图】-2024.5.7-改明敷 → 各字段。
-    兼容 D0403(1)【…】 这类带括号批次号的写法，图册号取括号前的主体。"""
+    括号编号属于完整图册号；工程号前缀不属于图册号。"""
+    name = re.sub(r"\s+", " ", name).strip()  # 包括从文件系统读到的 NBSP。
+    name = re.sub(r"^(?:\d+[-_])?[A-Za-z]+\d+[A-Za-z]*[-_]"
+                  r"(?=[A-Za-z]+\d+(?:[（(]\d+[）)])?(?=【|\s|[-_.]|$))", "", name)
     code = title = date_tag = rev_tag = None
     raw_code = None
-    m = re.match(r"^\s*([A-Za-z0-9]{2,}(?:[（(]\d+[）)])?)\s*【", name)
-    if not m:
-        m = re.match(r"^\s*([A-Za-z0-9]{2,}(?:[（(]\d+[）)])?)\s*[-_ ]", name)
+    m = re.match(r"^\s*((?=[A-Za-z0-9]*\d)[A-Za-z0-9]{2,}(?:[（(]\d+[）)])?)(?=【|\s|[-_.]|$)", name)
     if m:
         raw_code = m.group(1)
-        code = re.sub(r"[（(]\d+[）)]$", "", raw_code).upper()
+        code = normalize_no(raw_code)
     m = re.search(r"【([^】]+)】", name)
     if m:
         title = m.group(1).strip()
+    # 不带【】的目录也常使用「D0920(2) REV.00 册名」格式。
+    named_revision = re.match(
+        r"^([A-Za-z0-9]{2,}(?:[（(]\d+[）)])?)\s+"
+        r"(REV[.\s]*[A-Za-z0-9]+)\s+(.+)$", name, re.I)
+    if named_revision and not title:
+        raw_code = named_revision.group(1)
+        code = normalize_no(raw_code)
+        rev_tag = named_revision.group(2).upper()
+        title = named_revision.group(3).strip()
+        return code, title, None, rev_tag
     m = DATE_RE.search(name)
     if m:
         y, mo, d = m.group(1), m.group(2), m.group(3) or "1"
@@ -55,7 +66,23 @@ def parse_folder_name(name: str):
     return code, title, date_tag, rev_tag
 
 
-def _match_files_to_entries(entries, files_rows):
+def resolve_volume_code(folder_name, ml_file=None, volume_ref_no=None):
+    """优先保留文件夹完整编号，兼容目录文件名与表头后备；不丢弃括号。
+
+    文件夹显式的 D0923(1) 优先于旧 ML 中的 D0923，不能据此合并两册。
+    """
+    code = parse_folder_name(folder_name)[0]
+    if code:
+        return code
+    match = re.search(r"(?:^|[-_ ])([A-Z]+\d+[A-Z]*(?:\(\d+\))?)[-_ ]"
+                      r"(?:ML|MULU)(?=[-_. ]|$)", normalize_no(ml_file or ""))
+    if match:
+        return match[1]
+    ref = normalize_no(volume_ref_no or "").rsplit("-", 1)[-1]
+    return ref if re.fullmatch(r"[A-Z]+\d+[A-Z]*(?:\(\d+\))?", ref) else None
+
+
+def _match_files_to_entries(entries, files_rows, *, heal=True):
     """匹配完整图号边界，优先最长图号；有歧义时保留为未匹配。
 
     OCR 掉尾数字只在原版文件能唯一补全、且不存在精确条目时纠正。
@@ -65,6 +92,8 @@ def _match_files_to_entries(entries, files_rows):
     stems = {normalize_no(Path(f["filename"]).stem) for f in files_rows}
     proposals = []
     for e in entries:
+        if not heal:
+            break  # 人工图号保持用户输入，不进行 OCR 愈合。
         no = normalize_no(e["drawing_no"])
         if not no or no in stems:
             continue
@@ -112,8 +141,8 @@ def _match_files_to_entries(entries, files_rows):
 
 def _ml_fingerprint(path: str) -> str:
     st = os.stat(path)
-    # 文字 PDF 解析规则升级后，旧缓存须重新识别一次。
-    version = "text-v2:" if Path(path).suffix.lower() == ".pdf" else ""
+    # 共用表头规则升级后，PDF（含 OCR）和 DWG/DXF 旧缓存均须重新识别一次。
+    version = "header-v3:"
     return f"{version}{st.st_size}:{st.st_mtime_ns}"
 
 
@@ -145,7 +174,27 @@ def parse_ml_cached(conn, ml_path: str) -> dict:
     return parsed
 
 
-def scan_volume(conn, folder: str, log, root=None):
+def replace_volume_entries(conn, vid, entries, files_rows, *, heal=True):
+    """在调用方事务中替换目录并重建文件关联，搜索/版本/清册立即使用新值。"""
+    entry_rows = [dict(e, _id=i) for i, e in enumerate(entries)]
+    for f in files_rows:
+        f["matched_entry_id"] = None
+    _match_files_to_entries(entry_rows, files_rows, heal=heal)
+    conn.execute("DELETE FROM entries WHERE volume_id=?", (vid,))
+    entry_ids = {}
+    for e in entry_rows:
+        cur = conn.execute(
+            """INSERT INTO entries(volume_id,seq,drawing_no,title,rev,page,remark,raw_text)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (vid, e.get("seq"), e["drawing_no"], e.get("title"), e.get("rev"),
+             e.get("page"), e.get("remark"), e.get("raw_text")))
+        entry_ids[e["_id"]] = cur.lastrowid
+    for f in files_rows:
+        conn.execute("UPDATE files SET matched_entry_id=? WHERE id=? AND volume_id=?",
+                     (entry_ids.get(f["matched_entry_id"]), f["id"], vid))
+
+
+def scan_volume(conn, folder: str, log, root=None, *, reset_correction=False, revision=None):
     folder_name = os.path.basename(folder.rstrip("\\/"))
     code, title, date_tag, rev_tag = parse_folder_name(folder_name)
     names = sorted(os.listdir(folder))
@@ -153,6 +202,7 @@ def scan_volume(conn, folder: str, log, root=None):
     pdfs = sorted(n for n in ml_files if n.lower().endswith(".pdf"))
     if pdfs:  # 同时存在 PDF 与 DWG 目录文件时，优先识别 PDF
         ml_files = pdfs[:1] + [n for n in ml_files if n not in pdfs]
+    code = resolve_volume_code(folder_name, ml_files[0] if ml_files else None)
     other_files = [n for n in names if os.path.isfile(os.path.join(folder, n))]
 
     row = {
@@ -184,8 +234,7 @@ def scan_volume(conn, folder: str, log, root=None):
             elif not row["title"]:
                 row["title"] = None
             if not row["code"] and row["volume_ref_no"]:
-                row["code"] = re.sub(r"[（(]\d+[）)]", "",
-                                     normalize_no(row["volume_ref_no"]).rsplit("-", 1)[-1])
+                row["code"] = resolve_volume_code(folder_name, row["ml_file"], row["volume_ref_no"])
             # 纯图号命名的文件夹（如内层 "D0401"）不会把图号本身当修订标记
             if row["rev_tag"] and row["code"] and row["rev_tag"].upper() == row["code"]:
                 row["rev_tag"] = None
@@ -200,7 +249,8 @@ def scan_volume(conn, folder: str, log, root=None):
             row["parse_error"] = f"{type(ex).__name__}: {ex}"
             log(f"  [fail] {folder_name}: {row['parse_error']}")
 
-    entry_rows = [dict(e, _id=i) for i, e in enumerate(entries)]
+    if reset_correction and row["parse_status"] == "failed":
+        raise ValueError(row["parse_error"] or "目录识别失败")
     files_rows = []
     for n in other_files:
         p = os.path.join(folder, n)
@@ -211,13 +261,26 @@ def scan_volume(conn, folder: str, log, root=None):
         files_rows.append({"filename": n, "path": p, "ext": Path(n).suffix.lower(),
                            "size": st.st_size, "mtime": st.st_mtime,
                            "matched_entry_id": None})
-    _match_files_to_entries(entry_rows, files_rows)
     os.listdir(folder)  # 解析期间若目录掉线，终止本册更新，保留旧索引。
     with conn:  # 文件读取及匹配已完成；替换整册索引的短事务，失败整册回滚。
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute("SELECT 1 FROM ignored_volumes WHERE folder_path=?", (folder,)).fetchone():
             log(f"  [skip] {folder_name}: 解析期间已手动移除，保留移除状态")
             return None
+        if revision is not None:
+            current = conn.execute("SELECT scanned_at FROM volumes WHERE folder_path=?",
+                                   (folder,)).fetchone()
+            if not current or current["scanned_at"] != revision:
+                raise ValueError("该册已被修改，请关闭编辑器并重新打开")
+        if reset_correction:
+            conn.execute("DELETE FROM manual_corrections WHERE folder_path=?", (folder,))
+        correction = conn.execute(
+            "SELECT title, entries_json FROM manual_corrections WHERE folder_path=?",
+            (folder,)).fetchone()
+        if correction:
+            entries = json.loads(correction["entries_json"])
+            row.update(title=correction["title"], parse_method="manual",
+                       parse_status="ok" if entries else "empty", parse_error=None)
         old = conn.execute("SELECT id FROM volumes WHERE folder_path=?", (folder,)).fetchone()
         if old:
             conn.execute("DELETE FROM volumes WHERE id=?", (old["id"],))
@@ -229,20 +292,14 @@ def scan_volume(conn, folder: str, log, root=None):
                :project,:volume_ref_no,:ml_file,:scan_root,:parse_status,:parse_method,:parse_error,
                :ml_raw_text,:scanned_at)""", row)
         vid = cur.lastrowid
-        entry_ids = {}
-        for e in entry_rows:
-            c = conn.execute(
-                """INSERT INTO entries(volume_id,seq,drawing_no,title,rev,page,remark,raw_text)
-                   VALUES(?,?,?,?,?,?,?,?)""",
-                (vid, e.get("seq"), e["drawing_no"], e.get("title"), e.get("rev"),
-                 e.get("page"), e.get("remark"), None))
-            entry_ids[e["_id"]] = c.lastrowid
         for f in files_rows:
-            conn.execute(
+            cur = conn.execute(
                 """INSERT INTO files(volume_id,filename,path,ext,size,mtime,matched_entry_id)
                    VALUES(?,?,?,?,?,?,?)""",
                 (vid, f["filename"], f["path"], f["ext"], f["size"], f["mtime"],
-                 entry_ids.get(f["matched_entry_id"])))
+                 None))
+            f["id"] = cur.lastrowid
+        replace_volume_entries(conn, vid, entries, files_rows, heal=not correction)
     unmatched = [f["filename"] for f in files_rows if f["matched_entry_id"] is None
                  and not is_ml_file(f["filename"])]
     return {"folder": folder, "status": row["parse_status"],

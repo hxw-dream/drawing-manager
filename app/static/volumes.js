@@ -7,6 +7,11 @@ let ignored = [];       // 已从索引移除的册
 let folderNames = {};   // scan_root -> 自定义显示名
 let projList = [];      // 全部项目
 let selFolder = null;   // 当前选中的图纸库文件夹（scan_root），null = 文件夹列表视图
+let editor = null;
+const entryFields = [
+  ["seq", "序号"], ["drawing_no", "图号"], ["title", "图名"],
+  ["rev", "版本"], ["page", "页码"], ["remark", "备注"]
+];
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -94,6 +99,78 @@ async function renameFolder(root) {
   });
   await loadAll();
   render();
+}
+
+function addEntryRow(entry = {}) {
+  const row = document.createElement("tr");
+  row.innerHTML = entryFields.map(([key, label]) =>
+    `<td><input data-field="${key}" aria-label="${label}" value="${esc(entry[key])}" ${key === "drawing_no" ? "required" : ""}></td>`
+  ).join("") + '<td><button type="button" class="entry-remove">删除行</button></td>';
+  row.querySelector(".entry-remove").onclick = () => row.remove();
+  editor.querySelector("tbody").append(row);
+}
+
+async function editVolume(id) {
+  try {
+    const data = await api(`/api/volumes/${id}/entries`);
+    if (editor) editor.remove();
+    editor = document.createElement("dialog");
+    editor.className = "entry-editor";
+    editor.innerHTML = `<form id="entry-form">
+      <h3>补录 / 修正目录</h3>
+      <div class="path">${esc(data.volume.folder_path)}</div>
+      <p class="meta">保存后立即用于搜索和清册，重扫会保留人工修正。</p>
+      ${data.volume.parse_error ? `<p class="editor-error">识别信息：${esc(data.volume.parse_error)}</p>` : ""}
+      <label class="editor-title">册名 <input id="entry-volume-title" required maxlength="2000" value="${esc(data.volume.title || data.volume.folder_name)}"></label>
+      <div class="entry-table"><table><thead><tr>${entryFields.map(([, label]) => `<th>${label}</th>`).join("")}<th>操作</th></tr></thead><tbody></tbody></table></div>
+      <button id="entry-add" type="button">新增一行</button>
+      <details><summary>查看本册文件名（${data.files.length}）</summary><pre>${esc(data.files.map(f => f.filename).join("\n"))}</pre></details>
+      <details><summary>查看识别原文</summary><pre>${esc(data.volume.ml_raw_text || "无识别原文")}</pre></details>
+      <p id="entry-error" class="editor-error" role="alert"></p>
+      <div class="editor-actions">
+        ${data.volume.parse_method === "manual" ? '<button id="entry-reset" type="button">恢复自动识别</button>' : ""}
+        <button id="entry-cancel" type="button">取消</button>
+        <button id="entry-save" type="submit" class="primary">保存目录</button>
+      </div>
+    </form>`;
+    document.body.append(editor);
+    data.entries.forEach(addEntryRow);
+    if (!data.entries.length) addEntryRow();
+    const close = () => { editor.close(); editor.remove(); editor = null; };
+    editor.querySelector("#entry-add").onclick = () => addEntryRow();
+    editor.querySelector("#entry-cancel").onclick = close;
+    editor.oncancel = ev => { ev.preventDefault(); close(); };
+    async function submit(path, body) {
+      const dialog = editor;
+      dialog.querySelectorAll("button").forEach(b => { b.disabled = true; });
+      dialog.oncancel = ev => ev.preventDefault();
+      try {
+        await api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+        close();
+        await loadAll(); render();
+      } catch (e) {
+        if (editor === dialog) {
+          dialog.querySelector("#entry-error").textContent = e.message;
+          dialog.querySelectorAll("button").forEach(b => { b.disabled = false; });
+          dialog.oncancel = ev => { ev.preventDefault(); close(); };
+        } else alert(e.message);
+      }
+    }
+    editor.querySelector("form").onsubmit = ev => {
+      ev.preventDefault();
+      const entries = Array.from(editor.querySelectorAll("tbody tr"), row =>
+        Object.fromEntries(Array.from(row.querySelectorAll("input"), input => [input.dataset.field, input.value.trim()])));
+      submit(`/api/volumes/${id}/correction`, {title: editor.querySelector("#entry-volume-title").value,
+        entries, revision: data.revision});
+    };
+    const reset = editor.querySelector("#entry-reset");
+    if (reset) reset.onclick = () => {
+      if (confirm("恢复自动识别将替换本册的人工目录，是否继续？")) {
+        submit(`/api/volumes/${id}/correction/reset`, {revision: data.revision});
+      }
+    };
+    editor.showModal();
+  } catch (e) { alert(e.message); }
 }
 
 function openBtn(path, label, select) {
@@ -192,10 +269,12 @@ function volumeList() {
       <h3>${esc(v.title || v.folder_name)} ${v.code ? `<span class="badge">${esc(v.code)}</span>` : ""}</h3>
       <div>${verMeta(v, [`${v.entry_count} 条目录 / ${v.file_count} 个文件`,
         v.parse_status !== "ok" ? `<span class="badge rev">${esc(v.parse_status)}</span>` : ""])}</div>
+      ${v.parse_method === "manual" ? '<div class="meta">已人工修正 · 重扫保留</div>' : ""}
       <div class="path">📁 ${esc(v.folder_path)}</div>
       ${v.ml_file ? `<div class="fileline"><span class="fname">📑 目录文件: ${esc(v.ml_file)}</span><span class="actions" data-path="${esc(v.ml_path || (v.folder_path + "\\" + v.ml_file))}"></span></div>` : ""}
       <div class="fileline">
         <span class="actions" data-path="${esc(v.folder_path)}" data-folder="1"></span>
+        <button class="vol-edit" data-id="${v.id}">补录 / 修正目录</button>
         <button class="vol-del" data-path="${esc(v.folder_path)}" data-name="${esc(v.title || v.folder_name)}">🗑 从索引移除</button>
       </div>
     </div>`).join("");
@@ -220,6 +299,9 @@ function render() {
   });
   document.querySelectorAll(".vol-del").forEach(el => {
     el.onclick = () => removeVolume(el.dataset.path, el.dataset.name);
+  });
+  document.querySelectorAll(".vol-edit").forEach(el => {
+    el.onclick = () => editVolume(el.dataset.id);
   });
   document.querySelectorAll(".vol-restore").forEach(el => {
     el.onclick = () => restoreVolume(el.dataset.path);

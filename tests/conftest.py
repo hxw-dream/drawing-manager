@@ -1,4 +1,4 @@
-"""测试公共设施：临时索引库 + 用真实 ML 黄金用例搭出的临时图纸库。"""
+"""测试公共设施：临时索引库 + 用合成 ML 黄金用例搭出的临时图纸库。"""
 import shutil
 import sys
 from pathlib import Path

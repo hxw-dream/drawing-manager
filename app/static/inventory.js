@@ -50,7 +50,7 @@ window.dmLoadInventory = function () {
     .then(inv => {
       if (!inv.items.length) {
         document.getElementById("inv-stats").style.display = "none";
-        document.getElementById("inv-results").innerHTML = `<div class="empty">当前项目还没有图纸，请先在「搜索」页扫描入库。</div>`;
+        document.getElementById("inv-results").innerHTML = `<div class="empty">当前项目还没有图纸，可先<a href="#scan">扫描入库</a>。</div>`;
         return;
       }
       document.getElementById("inv-stats").style.display = "flex";

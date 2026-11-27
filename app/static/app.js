@@ -30,7 +30,6 @@ function verMeta(v, extra = []) {
 /* ---------- 条目排序 ---------- */
 let sortKey = localStorage.getItem("dm_sort_key") || "drawing_no";
 let sortDir = localStorage.getItem("dm_sort_dir") || "asc";
-const SORT_LABEL = { drawing_no: "图号", date: "修改日期", versions: "同图号多版本" };
 
 function natKey(s) {
   return String(s || "").split(/(\d+)/).map(p => /^\d+$/.test(p) ? parseInt(p, 10) : p);
@@ -65,7 +64,7 @@ function sortedGroups(groups) {
 
 function renderEntryGroups(groups) {
   if (!groups.length) return "";
-  const title = `图纸条目（按图号分组 · ${SORT_LABEL[sortKey]} · ${sortDir === "asc" ? "递增" : "递减"}）`;
+  const title = `图纸条目 · ${groups.length} 个图号`;
   return `<div class="section-title">${title}</div>` +
     groups.map(g => {
       const first = g.versions[0];
@@ -94,7 +93,7 @@ function renderEntryGroups(groups) {
 
 function renderVolumes(vols) {
   if (!vols.length) return "";
-  return `<div class="section-title">匹配的册</div>` + vols.map(v => `
+  return `<div class="section-title">匹配图册 · ${vols.length} 册</div>` + vols.map(v => `
     <div class="card">
       <h3>${esc(v.title || v.folder_name)} ${v.code ? `<span class="badge">${esc(v.code)}</span>` : ""}</h3>
       <div>${verMeta(v, [`${v.entry_count} 条目录`])}</div>
@@ -106,7 +105,7 @@ function renderVolumes(vols) {
 
 function renderLooseFiles(files) {
   if (!files.length) return "";
-  return `<div class="section-title">未入目录的文件（按文件名命中）</div>` + files.map(f => `
+  return `<div class="section-title">未入目录的文件 · ${files.length} 个</div>` + files.map(f => `
     <div class="card">
       <h3>📄 ${esc(f.filename)}</h3>
       <div>${verMeta(f, [esc(f.folder_name)])}</div>
@@ -127,46 +126,90 @@ function bindActionButtons() {
 }
 
 let lastData = null;
-let lastProject = null;
-let lastQuery = null;
+let lastSearchPath = null;
 let searchSerial = 0;
 let pendingSearch = null;
+let loadingLibraries = null;
+
+function loadLibraries() {
+  const project = dmCurrentProject();
+  const select = $("#searchLibrary");
+  select.disabled = true;
+  const request = api(`/api/search/libraries?project=${project}`).then(libraries => {
+    if (loadingLibraries !== request || project !== dmCurrentProject()) return;
+    const selected = select.value;
+    const names = libraries.map(({ root, name }) => name || root.split(/[\\/]/).filter(Boolean).pop() || root);
+    const counts = new Map();
+    for (const name of names) counts.set(name, (counts.get(name) || 0) + 1);
+    const options = libraries.map(({ root }, i) => {
+      const name = names[i];
+      const option = new Option(counts.get(name) > 1 ? `${name}（${root}）` : name, root);
+      option.title = root;
+      return option;
+    });
+    select.replaceChildren(new Option("全部图纸库", ""), ...options);
+    if (libraries.some(({ root }) => root === selected)) select.value = selected;
+  }).catch(() => {
+    if (loadingLibraries === request && project === dmCurrentProject())
+      select.options[0].text = "全部图纸库（列表加载失败）";
+  }).finally(() => {
+    if (loadingLibraries === request) {
+      loadingLibraries = null;
+      select.disabled = false;
+    }
+  });
+  loadingLibraries = request;
+}
+
+function searchPath() {
+  const params = new URLSearchParams({
+    q: $("#q").value.trim(), project: dmCurrentProject(), scope: $("#searchScope").value,
+  });
+  const root = $("#searchLibrary").value;
+  if (root) params.set("root", root);
+  return `/api/search?${params}`;
+}
 
 function clearSearch() {
   searchSerial++;
   if (pendingSearch) pendingSearch.abort();
   pendingSearch = null;
   lastData = null;
-  lastProject = lastQuery = null;
+  lastSearchPath = null;
   $("#sortbar").style.display = "none";
 }
 
+function showSearchStart() {
+  $("#results").replaceChildren($("#searchStart").content.cloneNode(true));
+}
+
 function renderResults() {
-  if (!lastData || lastProject !== dmCurrentProject() || lastQuery !== $("#q").value.trim()) return;
-  const groups = sortedGroups(lastData.entry_groups);
+  if (!lastData || lastSearchPath !== searchPath()) return;
+  const drawings = $("#searchScope").value === "drawings";
+  const groups = drawings ? sortedGroups(lastData.entry_groups) : [];
   $("#sortbar").style.display = groups.length ? "flex" : "none";
-  const html = renderEntryGroups(groups) + renderVolumes(lastData.volume_hits) + renderLooseFiles(lastData.loose_files);
-  $("#results").innerHTML = html || `<div class="empty">没有命中。试试别的关键字，或先扫描入库。</div>`;
+  const html = drawings ? renderEntryGroups(groups) + renderLooseFiles(lastData.loose_files)
+    : renderVolumes(lastData.volume_hits);
+  $("#results").innerHTML = html || `<div class="empty">没有匹配的${drawings ? "图纸" : "图册"}。试试别的关键字，或先扫描入库。</div>`;
   bindActionButtons();
 }
 
 async function doSearch() {
-  const q = $("#q").value.trim();
-  const project = dmCurrentProject();
   const box = $("#results");
   clearSearch();
   const serial = searchSerial;
-  if (!q) { box.innerHTML = `<div class="empty">请输入关键字。</div>`; return; }
+  if (!$("#q").value.trim()) { showSearchStart(); return; }
+  box.innerHTML = `<div class="empty">搜索中…</div>`;
+  await loadingLibraries;
+  if (serial !== searchSerial) return;
+  const path = searchPath();
   const controller = new AbortController();
   pendingSearch = controller;
-  box.innerHTML = `<div class="empty">搜索中…</div>`;
   try {
-    const data = await api(`/api/search?q=${encodeURIComponent(q)}&project=${project}`,
-                           { signal: controller.signal });
-    if (serial !== searchSerial || project !== dmCurrentProject() || q !== $("#q").value.trim()) return;
+    const data = await api(path, { signal: controller.signal });
+    if (serial !== searchSerial || path !== searchPath()) return;
     lastData = data;
-    lastProject = project;
-    lastQuery = q;
+    lastSearchPath = path;
     renderResults();
   } catch (e) {
     if (serial === searchSerial && e.name !== "AbortError")
@@ -178,7 +221,8 @@ async function doSearch() {
 
 document.addEventListener("dmprojectchange", () => {
   clearSearch();
-  $("#results").innerHTML = `<div class="empty">请输入关键字搜索当前项目。</div>`;
+  $("#searchLibrary").replaceChildren(new Option("全部图纸库", ""));
+  showSearchStart();
 });
 
 /* ---------- 扫描 ---------- */
@@ -261,11 +305,29 @@ async function startScan() {
 
 /* DOM 绑定推迟到 DOMContentLoaded：扫描按钮在侧边栏由 common.js 动态创建 */
 document.addEventListener("DOMContentLoaded", () => {
-  $("#searchBtn").onclick = doSearch;
-  $("#q").addEventListener("keydown", e => { if (e.key === "Enter") doSearch(); });
+  const scopeSelect = $("#searchScope");
+  const savedScope = localStorage.getItem("dm_search_scope");
+  scopeSelect.value = ["drawings", "volumes"].includes(savedScope) ? savedScope : "drawings";
+  function updateSearchHint() {
+    $("#q").placeholder = scopeSelect.value === "volumes"
+      ? "搜册名、卷册号… 如：供水系统 / D0920"
+      : "搜图号、图名、文件名… 如：照明布置 / 泵房接线";
+  }
+  updateSearchHint();
+  scopeSelect.onchange = () => {
+    localStorage.setItem("dm_search_scope", scopeSelect.value);
+    updateSearchHint();
+    doSearch();
+  };
+  $("#searchLibrary").onchange = doSearch;
+  $("#searchForm").onsubmit = e => {
+    e.preventDefault();
+    doSearch();
+  };
   $("#q").addEventListener("input", () => {
     clearSearch();
-    $("#results").innerHTML = `<div class="empty">输入关键字后点击搜索。</div>`;
+    if ($("#q").value.trim()) $("#results").innerHTML = `<div class="empty">按回车或点击搜索。</div>`;
+    else showSearchStart();
   });
 
   /* 排序控件 */
@@ -297,9 +359,9 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 window.dmLoadSearch = function () {
-  if (lastData && lastProject === dmCurrentProject() && lastQuery === $("#q").value.trim())
-    renderResults();
-  else if ($("#q").value.trim()) return doSearch();
+  loadLibraries();
+  if ($("#q").value.trim()) return doSearch();
+  showSearchStart();
 };
 
 window.dmLoadScan = function () {

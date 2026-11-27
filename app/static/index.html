@@ -5,20 +5,35 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>工程图纸文件管理</title>
 <script>if(localStorage.dm_theme==='dark')document.documentElement.classList.add('dark')</script>
-<link rel="stylesheet" href="style.css?v=8">
+<link rel="stylesheet" href="style.css?v=12">
 </head>
 <body>
-<header class="titlebar">
-  <h1 class="page-title">工程图纸文件管理系统</h1>
-</header>
 <main>
+  <header class="titlebar"><h1 class="page-title">图纸搜索</h1></header>
   <section id="view-search">
+  <form id="searchForm" role="search">
   <div id="searchrow">
-    <input id="q" placeholder="搜图号、图名、册名、文件名… 字词不必连续，如：办公照明 / 泵房布置" autofocus>
-    <button id="searchBtn" class="primary">搜索</button>
+    <input id="q" aria-label="搜索关键词" placeholder="搜图号、图名、文件名… 如：照明布置 / 泵房接线" autofocus>
+    <button id="searchBtn" type="submit" class="primary">搜索</button>
   </div>
+  <div class="search-filters">
+    <div class="search-filter">
+      <label for="searchLibrary">图纸库</label>
+      <select id="searchLibrary" disabled>
+        <option value="">全部图纸库</option>
+      </select>
+    </div>
+    <div class="search-filter">
+      <label for="searchScope">检索对象</label>
+      <select id="searchScope">
+        <option value="drawings">图纸</option>
+        <option value="volumes">图册</option>
+      </select>
+    </div>
+  </div>
+  </form>
   <div id="sortbar" style="display:none">
-    <span class="meta">排序</span>
+    <label for="sortKey">排序</label>
     <select id="sortKey">
       <option value="drawing_no">图号</option>
       <option value="date">修改日期</option>
@@ -26,11 +41,19 @@
     </select>
     <button id="sortDir">递增 ↑</button>
   </div>
-  <div id="results"><div class="empty">输入关键字搜索，或先在上方填入根目录「扫描入库」。</div></div>
+  <template id="searchStart">
+    <div class="search-start">
+      <span class="sheet-symbol" aria-hidden="true"></span>
+      <h2>查找项目图纸</h2>
+      <p>请输入关键字搜索，或按图册浏览。首次使用可先扫描图纸库。</p>
+      <div class="start-links"><a href="#volumes">浏览图册 →</a><a href="#scan">扫描入库 →</a></div>
+    </div>
+  </template>
+  <div id="results"></div>
   </section>
   <section id="view-scan" hidden>
     <div class="card">
-      <h3>📥 扫描入库</h3>
+      <h3><label for="root">图纸根目录</label></h3>
       <div class="meta" style="margin-bottom:10px">填写图纸根目录，其下所有含 -ML 目录文件的文件夹会被识别为一册；可随时重扫，增量更新，已消失的册自动移出索引</div>
       <div id="scanbox">
         <input id="root" placeholder="图纸根目录，如 D:\图纸库">
@@ -52,7 +75,7 @@
     <div id="inv-results"><div class="empty">加载中…</div></div>
   </section>
 </main>
-<script src="common.js?v=11"></script><script src="app.js?v=15"></script><script src="volumes.js?v=11"></script><script src="versions.js?v=10"></script><script src="inventory.js?v=6"></script>
+<script src="common.js?v=12"></script><script src="app.js?v=18"></script><script src="volumes.js?v=12"></script><script src="versions.js?v=10"></script><script src="inventory.js?v=7"></script>
 <script src="projects.js?v=3"></script>
 <script>
   dmBindSidebar();

@@ -85,6 +85,12 @@ CREATE TABLE IF NOT EXISTS projects (
     name TEXT UNIQUE NOT NULL,   -- 项目名
     created_at REAL
 );
+CREATE TABLE IF NOT EXISTS manual_corrections (
+    folder_path TEXT PRIMARY KEY, -- 人工修正独立保存，重扫/移除再恢复不会丢失
+    title TEXT NOT NULL,
+    entries_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS folder_projects (
     scan_root TEXT PRIMARY KEY,  -- 导入根目录 → 所属项目
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE
@@ -130,6 +136,12 @@ def initialize():
             conn.execute(
                 "INSERT OR IGNORE INTO projects(id, name, created_at) VALUES(1, '默认项目', ?)",
                 (time.time(),))
+        # schema 事务提交后再备份，避免在持有写事务的连接上调用 backup 而等待自身。
+        from .index_migrations import repair_legacy_codes, repair_legacy_titles
+
+        with closing(_open_connection()) as conn:
+            repair_legacy_titles(conn, DATA_DIR)
+            repair_legacy_codes(conn, DATA_DIR)
         _initialized_db = target
 
 

@@ -11,7 +11,7 @@ def test_parse_folder_name():
     assert parse_folder_name("D0401【综合办公楼照明施工图】") == (
         "D0401", "综合办公楼照明施工图", None, None)
     code, _t, _d, rev = parse_folder_name("D0403(1)【电控楼照明检修接线图】-2024.7.5")
-    assert code == "D0403" and rev is None  # 括号批次号并入图册号，不进修订标记
+    assert code == "D0403(1)" and rev is None  # 括号编号保留在图册号中，不进修订标记
 
 
 def test_scan_root_indexes_and_matches(tmp_db, sample_library):

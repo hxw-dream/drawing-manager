@@ -28,7 +28,7 @@ HEADER_KEYWORDS = {
     "remark": ["REMARK", "备注"],
 }
 
-LABEL_PROJECT = ["PROJECT", "工程名称", "项目名称"]
+LABEL_PROJECT = ["PROJECT NAME", "PROJECT", "工程名称", "项目名称"]
 LABEL_VOLNAME = ["VOLUME NAME", "册名", "卷册名称", "卷名", "NAME"]
 
 
@@ -113,23 +113,45 @@ def _detect_columns(boxes):
 
 
 def _label_value(boxes, labels, exclude_labels):
-    """取标签的值：优先同行右侧，其次紧邻下方。"""
+    """在标签所在行/双语单元格取值，不能跨行借用上方工程名。"""
     label_box = None
-    for b in boxes:
-        if any(_norm_token(b["text"]) == _norm_token(lb) for lb in labels):
-            label_box = b
+    for label in labels:  # 完整字段名优先于通用 NAME。
+        for b in boxes:
+            if _norm_token(b["text"]) != _norm_token(label):
+                continue
+            if label == "NAME":
+                above = [v for v in boxes if _norm_token(v["text"]) == "VOLUME"
+                         and abs(v["x0"] - b["x0"]) <= max(20, b["y1"] - b["y0"])
+                         and 0 <= b["y0"] - v["y1"] <= max(55, b["y1"] - b["y0"])]
+                if not above:
+                    continue  # PROJECT NAME / FILE NAME 中的 NAME 不是册名标签。
+                v = max(above, key=lambda v: v["y1"])
+                label_box = {**b, "y0": v["y0"], "cy": (v["y0"] + b["y1"]) / 2}
+            else:
+                label_box = b
+            break
+        if label_box:
             break
     if not label_box:
         return None
     cands = []
+    margin = max(55, (label_box["y1"] - label_box["y0"]) / 2)
+    top, bottom = label_box["y0"] - margin, label_box["y1"] + 8
+    # 同一表头行的下一字段是当前字段的右边界，避免把阶段/签名借作字段值。
+    right = min((b["x0"] for b in boxes if b["x0"] > label_box["x1"]
+                 and top <= b["cy"] <= bottom
+                 and any(_norm_token(b["text"]).startswith(_norm_token(lb))
+                         for lb in exclude_labels)), default=float("inf"))
     for b in boxes:
         if b is label_box or not b["text"]:
             continue
         t = _norm_token(b["text"])
         if any(_norm_token(lb) in t for lb in exclude_labels):
             continue
-        same_row_right = b["cy"] <= label_box["y1"] + 8 and b["x0"] >= label_box["x1"] - 12
-        below = label_box["y1"] - 5 <= b["cy"] <= label_box["y1"] + 55
+        same_row_right = (top <= b["cy"] <= bottom
+                          and label_box["x1"] - 12 <= b["x0"] < right)
+        below = (label_box["y1"] - 5 <= b["cy"] <= label_box["y1"] + 55
+                 and label_box["x0"] - 12 <= b["x0"] < right)
         if same_row_right or below:
             dist = abs(b["x0"] - label_box["x1"]) + abs(b["cy"] - label_box["cy"])
             cands.append((0 if same_row_right else 1, dist, b["text"]))
@@ -278,6 +300,7 @@ def parse_ml_pdf_text(path: str):
         return None
     # 标签值优先用完整文本行，避免 PROJECT/册名被拆成多个词后只取到首词。
     for labels, key in ((LABEL_PROJECT, "project"), (LABEL_VOLNAME, "volume_name")):
+        labels = [lb for lb in labels if lb != "NAME"]  # 通用 NAME 只能通过坐标与 VOLUME 配对。
         pattern = "|".join(re.escape(lb) for lb in sorted(labels, key=len, reverse=True))
         for i, line in enumerate(lines):
             match = re.match(rf"^({pattern})(?=$|[\s:：\-\u4e00-\u9fff])(.*)$", line, re.I)
