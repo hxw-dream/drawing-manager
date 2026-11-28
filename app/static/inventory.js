@@ -24,7 +24,7 @@ function catCards(inv) {
     const rows = byCat[cat].map(i => `
       <tr>
         <td class="no">${esc(i.drawing_no)}</td>
-        <td>${esc(i.title || "—")}</td>
+        <td>${esc(dmDrawingTitle(i.title))}</td>
         <td>${esc(i.code || "")} ${esc(i.volume_title || "")}</td>
         <td style="text-align:center">${i.rev ?? ""}</td>
         <td style="text-align:center">${i.file_count || "—"}</td>

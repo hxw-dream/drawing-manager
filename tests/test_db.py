@@ -27,7 +27,10 @@ def test_initialize_preserves_legacy_data_and_adds_scan_root(tmp_db):
             id INTEGER PRIMARY KEY, folder_path TEXT UNIQUE NOT NULL, folder_name TEXT NOT NULL
         )""")
         conn.execute("INSERT INTO volumes(folder_path, folder_name) VALUES('old/path', '旧册')")
+        conn.execute("CREATE TABLE ignored_volumes(folder_path TEXT PRIMARY KEY, folder_name TEXT, scan_root TEXT)")
+        conn.execute("INSERT INTO ignored_volumes VALUES('old/removed', '已移除', 'old')")
     with closing(db.connect()) as conn:
         row = conn.execute("SELECT folder_name, scan_root FROM volumes").fetchone()
         assert row["folder_name"] == "旧册" and row["scan_root"] is None
+        assert conn.execute("SELECT record_deleted FROM ignored_volumes").fetchone()[0] == 0
         assert conn.execute("SELECT name FROM projects WHERE id=1").fetchone()[0] == "默认项目"

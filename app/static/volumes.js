@@ -184,7 +184,7 @@ function openBtn(path, label, select) {
 }
 
 function bindActions() {
-  document.querySelectorAll(".actions").forEach(el => {
+  document.querySelectorAll("#vol-results .actions").forEach(el => {
     const p = el.dataset.path;
     if (el.dataset.folder) el.append(openBtn(p, "打开文件夹", false));
     else {
@@ -214,7 +214,8 @@ function ignoredList() {
     <div class="card">
       <h3>🚫 ${esc(g.folder_name)}</h3>
       <div class="path">📁 ${esc(g.folder_path)}</div>
-      <div class="fileline"><button class="vol-restore" data-path="${esc(g.folder_path)}">↩ 恢复</button></div>
+      <div class="fileline"><button class="vol-restore" data-path="${esc(g.folder_path)}">↩ 恢复</button>
+        <button class="vol-forget" data-path="${esc(g.folder_path)}" data-name="${esc(g.folder_name)}">删除记录</button></div>
     </div>`).join("");
 }
 
@@ -305,6 +306,18 @@ function render() {
   });
   document.querySelectorAll(".vol-restore").forEach(el => {
     el.onclick = () => restoreVolume(el.dataset.path);
+  });
+  box.querySelectorAll(".vol-forget").forEach(button => {
+    button.onclick = async () => {
+      const { path, name } = button.dataset;
+      if (!confirm(`删除「${name}」的移除记录？\n\n删除后，本列表将无法恢复该册。重扫仍会跳过该路径，磁盘图纸会保留。`)) return;
+      button.disabled = true;
+      try {
+        await api("/api/volumes/ignored/delete", { method: "POST",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ folder_path: path }) });
+        await loadAll(); render();
+      } catch (e) { button.disabled = false; alert(e.message); }
+    };
   });
   document.querySelectorAll(".fol-del").forEach(el => {
     el.onclick = (ev) => { ev.stopPropagation(); removeFolder(el.dataset.root); };

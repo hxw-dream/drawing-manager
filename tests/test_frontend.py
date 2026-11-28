@@ -119,6 +119,86 @@ def wait_pending(page, ui, count):
     assert len(ui["pending"]) == count
 
 
+def test_theme_follows_system_until_manually_overridden(page, ui):
+    root = page.locator("html")
+    system = page.get_by_role("button", name="跟随系统", exact=True)
+    expect(system).to_have_attribute("aria-pressed", "true")
+    page.emulate_media(color_scheme="dark")
+    expect(root).to_have_class("dark")
+    page.emulate_media(color_scheme="light")
+    expect(root).not_to_have_class("dark")
+    page.get_by_role("button", name="深色", exact=True).click()
+    page.reload()
+    expect(page.get_by_role("button", name="深色", exact=True)).to_have_attribute("aria-pressed", "true")
+    page.emulate_media(color_scheme="dark")
+    page.emulate_media(color_scheme="light")
+    expect(root).to_have_class("dark")
+    system.click()
+    expect(root).not_to_have_class("dark")
+    page.emulate_media(color_scheme="dark")
+    page.reload()
+    expect(root).to_have_class("dark")
+    expect(system).to_have_attribute("aria-pressed", "true")
+    page.get_by_role("button", name="浅色", exact=True).click()
+    expect(root).not_to_have_class("dark")
+
+
+def test_bilingual_drawing_titles_and_reader_column(page, ui):
+    cases = [
+        ("LIST OF MAIN EQUIPMENT AND MATERIAL 设备材料清册", "设备材料清册"),
+        ("220VDC热控电源柜系统图1 220VDC I&C POWER CABINET CONFIGURATION DIAGRAM 1", "220VDC热控电源柜系统图1"),
+        ("WIRING DIAGRAM 取水 PC 段接线图（HVAC启动）", "取水 PC 段接线图（HVAC启动）"),
+        ("10 kV UPS 电源接线图", "10 kV UPS 电源接线图"),
+        ("LIGHTING LAYOUT", "暂无中文图名"),
+    ]
+    assert page.evaluate("titles => titles.map(dmDrawingTitle)", [s for s, _ in cases]) == [
+        expected for _, expected in cases
+    ]
+    title = cases[0][0]
+    v = volume()
+    ui["volumes"] = [v]
+    ui["entries"] = [{"id": 3, "drawing_no": "D01", "title": title}]
+    hit = {**v, "volume_id": 1, "id": 3, "drawing_no": "D01", "title": title, "files": []}
+    page.route("**/api/search?*", lambda r: r.fulfill(json={
+        "entry_groups": [{"drawing_no": "D01", "versions": [hit]}], "loose_files": [],
+    }))
+    page.set_viewport_size({"width": 1176, "height": 729})
+    page.locator("#q").fill("MATERIAL")
+    page.locator("#q").press("Enter")
+    expect(page.locator(".drawing-heading")).to_have_text("D01 设备材料清册")
+    page.get_by_role("button", name="查看整册").click()
+    expect(page.locator("#readerTable td:nth-child(3)")).to_have_text("设备材料清册")
+    header = page.locator("#readerTable th").nth(2)
+    assert abs(header.bounding_box()["width"] - 400) <= 1
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert header.bounding_box()["width"] < 400
+
+
+def test_legacy_library_filter_uses_volume_ownership(page, ui):
+    # 两个库有相同图号，所选库只保留属于它的版本、散文件和图册。
+    roots = ["C:/A", "C:/AB"]
+    volumes = [{**volume(), "scan_root": root, "folder_path": root + "/vol",
+                "title": title} for root, title in zip(roots, ["来自甲库", "来自乙库"], strict=True)]
+    page.route("**/api/search/libraries?*", lambda route: route.fulfill(status=404, json={}))
+    page.route("**/api/volumes?*", lambda route: route.fulfill(json=volumes))
+    page.route("**/api/search?*", lambda route: route.fulfill(json={
+        "volume_hits": volumes,
+        "entry_groups": [{"drawing_no": "D01", "versions": [{**v, "files": []} for v in volumes]}],
+        "loose_files": [{**v, "filename": v["title"] + ".pdf"} for v in volumes],
+    }))
+    page.reload()
+    page.locator("#searchLibrary").select_option(roots[1])
+    page.locator("#q").fill("D01")
+    page.locator("#q").press("Enter")
+    results = page.locator("#results")
+    expect(results).to_contain_text("来自乙库.pdf")
+    expect(results).not_to_contain_text("来自甲库")
+    page.locator("#searchScope").select_option("volumes")
+    expect(results).to_contain_text("匹配图册 · 1 册")
+    expect(results).to_contain_text("来自乙库")
+    expect(results).not_to_contain_text("来自甲库")
+
+
 def test_empty_index_still_allows_restore(page, ui):
     ui["ignored"] = [volume()]
     page.locator('[data-view="volumes"]').click()
@@ -271,7 +351,7 @@ def open_editor(page, ui):
     page.locator('[data-view="volumes"]').click()
     page.locator(".volcard").click()
     page.locator(".vol-edit").click()
-    expect(page.locator("dialog")).to_be_visible()
+    expect(page.locator(".entry-editor")).to_be_visible()
 
 
 def test_manual_entry_add_delete_save(page, ui):
@@ -280,10 +360,10 @@ def test_manual_entry_add_delete_save(page, ui):
     page.locator('[data-field="drawing_no"]').fill("F10001-D0401-01")
     page.locator('[data-field="title"]').fill("12号泵照明")
     page.locator("#entry-add").click()
-    expect(page.locator("dialog tbody tr")).to_have_count(2)
+    expect(page.locator(".entry-editor tbody tr")).to_have_count(2)
     page.locator(".entry-remove").last.click()
     page.locator("#entry-save").click()
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".entry-editor")).to_have_count(0)
     expect(page.locator("#vol-results")).to_contain_text("已人工修正")
     assert ui["saved"][0]["entries"][0]["title"] == "12号泵照明"
     assert ui["saved"][0]["revision"] == 123
@@ -298,7 +378,7 @@ def test_manual_save_error_preserves_input_and_cancel_discards(page, ui):
     expect(page.locator("#entry-error")).to_have_text("图号重复")
     expect(page.locator('[data-field="title"]')).to_have_value("尚未保存的修正")
     page.locator("#entry-cancel").click()
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".entry-editor")).to_have_count(0)
     assert not ui["saved"]
 
 
@@ -308,12 +388,12 @@ def test_manual_restore_automatic_and_escape_close(page, ui):
     page.locator('[data-view="volumes"]').click()
     page.locator(".volcard").click()
     page.locator(".vol-edit").click()
-    expect(page.locator("dialog")).to_be_visible()
+    expect(page.locator(".entry-editor")).to_be_visible()
     page.locator("#entry-reset").click()
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".entry-editor")).to_have_count(0)
     expect(page.locator("#vol-results")).not_to_contain_text("已人工修正")
     assert ui["resets"] == [{"revision": 123}]
     page.locator(".vol-edit").click()
-    expect(page.locator("dialog")).to_be_visible()
+    expect(page.locator(".entry-editor")).to_be_visible()
     page.keyboard.press("Escape")
-    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".entry-editor")).to_have_count(0)

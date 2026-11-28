@@ -1,7 +1,39 @@
 /* 公共：侧边栏注入 + 主题切换 + 项目选择器（所有页面共用） */
 (function () {
   const h = document.documentElement;
-  if (localStorage.getItem("dm_theme") === "dark") h.classList.add("dark");
+  // 目录原文常把两种语言排在同一行；仅处理展示，人工编辑仍使用原文。
+  const han = /\p{Script=Han}/u;
+  function technicalText(text) {
+    const words = text.match(/[A-Za-z]+/g) || [];
+    return words.every(word => (/^[A-Z]{1,4}$/.test(word)
+      || /^(?:V|A|m|kV|kVA|kW|mm|cm|mA|Hz|kHz|Modbus|Ethernet)$/i.test(word))
+      && !/^(?:of|for|the|and|with|room|plan|list|note)$/i.test(word));
+  }
+
+  window.dmDrawingTitle = function (raw) {
+    const title = String(raw || "").trim();
+    if (!han.test(title)) return title ? "暂无中文图名" : "—";
+    return title.replace(/[^\p{Script=Han}]+/gu, (part, offset) => {
+      if (technicalText(part)) return part;
+      // 英文译名两端可能紧邻中文的编号、单位或右括号。
+      const left = offset > 0 ? part.match(/^[^\s/／|｜]+/)?.[0] : "";
+      const right = offset + part.length < title.length ? part.match(/[^\s/／|｜]+$/)?.[0] : "";
+      return [left, right].filter(s => s && technicalText(s)).join(" ") || " ";
+    }).replace(/\s+/g, " ").trim().replace(/^[|｜/／:：;；\s]+|[|｜/／:：;；\s]+$/g, "");
+  };
+  const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
+  function syncTheme() {
+    const saved = localStorage.getItem("dm_theme");
+    const mode = saved === "dark" || saved === "light" ? saved : "system";
+    h.classList.toggle("dark", mode === "dark" || (mode === "system" && systemTheme.matches));
+    document.querySelectorAll("#themeSeg .segopt").forEach(button =>
+      button.setAttribute("aria-pressed", String(button.dataset.mode === mode)));
+  }
+  syncTheme();
+  systemTheme.addEventListener("change", syncTheme);
+  window.addEventListener("storage", event => {
+    if (event.key === "dm_theme" || event.key === null) syncTheme();
+  });
 
   const SUN = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>';
   const MOON = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
@@ -26,10 +58,12 @@
         ${NAVS.map(n => `<a class="sb-link" data-view="${n.hash}" href="#${n.hash}" title="${n.label}">${n.icon}<span class="sb-label">${n.label}</span></a>`).join("")}
       </nav>
       <div class="sb-foot">
-        <div class="themeseg" id="themeSeg" role="group" aria-label="切换日间/夜间主题">
-          <span class="segthumb" aria-hidden="true"></span>
-          <button type="button" class="segopt" data-mode="light" aria-pressed="true" title="浅色主题">${SUN}<span class="seglabel">浅色</span></button>
+        <button type="button" id="runtimeBtn" aria-label="运行信息" title="运行信息">ⓘ<span class="sb-label"> 运行信息</span></button>
+        <div class="themeseg" id="themeSeg" role="group" aria-label="外观主题">
+          <button type="button" class="segopt" data-mode="light" aria-pressed="false" title="浅色主题">${SUN}<span class="seglabel">浅色</span></button>
           <button type="button" class="segopt" data-mode="dark" aria-pressed="false" title="深色主题">${MOON}<span class="seglabel">深色</span></button>
+          <button type="button" class="segopt" data-mode="system" aria-pressed="false" title="跟随系统">
+            <svg aria-hidden="true" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2" width="13" height="9" rx="1.5"/><path d="M8 11v3m-3 0h6"/></svg><span class="seglabel">跟随系统</span></button>
         </div>
         <button type="button" id="sbAuto" class="sb-auto" aria-pressed="false" title="收起后鼠标悬停自动展开">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 12h10"/><path d="m13 6 6 6-6 6"/><path d="m3 6 3 3-3 3"/></svg><span class="sb-label">悬停展开</span>
@@ -84,13 +118,8 @@
   };
 
   window.dmSetTheme = function (mode) {
-    const dark = mode === "dark";
-    h.classList.toggle("dark", dark);
-    localStorage.setItem("dm_theme", dark ? "dark" : "light");
-    const seg = document.getElementById("themeSeg");
-    if (seg) seg.querySelectorAll(".segopt").forEach(b =>
-      b.setAttribute("aria-pressed",
-        String((b.dataset.mode === "dark") === dark)));
+    localStorage.setItem("dm_theme", mode);
+    syncTheme();
   };
 
   window.dmBindTheme = function () {
@@ -98,9 +127,8 @@
     if (!seg) return;
     seg.querySelectorAll(".segopt").forEach(b => {
       b.onclick = () => window.dmSetTheme(b.dataset.mode);
-      b.setAttribute("aria-pressed",
-        String((b.dataset.mode === "dark") === h.classList.contains("dark")));
     });
+    syncTheme();
   };
 
   window.dmCurrentProject = function () {

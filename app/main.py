@@ -98,6 +98,17 @@ def app_version():
     return {"version": __version__}
 
 
+@app.get("/api/runtime")
+def runtime_info():
+    """从正在运行的进程和索引读取位置与册数，支持源码和绿色版。"""
+    program_dir = (Path(sys.executable).parent if getattr(sys, "frozen", False)
+                   else Path(__file__).resolve().parent.parent)
+    with closing(db.connect()) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM volumes").fetchone()[0]
+    return {"version": __version__, "program_dir": str(program_dir),
+            "index_path": str(db.DB_PATH.resolve()), "volume_count": count}
+
+
 @app.post("/api/scan")
 def start_scan(req: ScanReq):
     with _scan_lock:
@@ -220,7 +231,7 @@ def search(q: str, project: int = 1, scope: Literal["all", "volumes", "drawings"
                 "SELECT id, filename, path, ext, size, mtime FROM files WHERE matched_entry_id=?",
                 (r["id"],)).fetchall()]
         all_files = [dict(r) for r in conn.execute(
-            f"""SELECT f.id, f.filename, f.path, f.ext, f.size,
+            f"""SELECT f.id, f.filename, f.path, f.ext, f.size, v.id AS volume_id,
                       v.folder_name, v.folder_path, v.code, v.title AS volume_title,
                       v.date_tag, v.rev_tag, v.project
                FROM files f JOIN volumes v ON v.id=f.volume_id
@@ -430,7 +441,18 @@ def delete_folder(req: FolderPathReq):
 @app.post("/api/volumes/restore")
 def restore_volume(req: VolumePathReq):
     with db.connect() as conn:
-        conn.execute("DELETE FROM ignored_volumes WHERE folder_path=?", (req.folder_path,))
+        conn.execute("DELETE FROM ignored_volumes WHERE folder_path=? AND record_deleted=0",
+                     (req.folder_path,))
+    return {"ok": True}
+
+
+@app.post("/api/volumes/ignored/delete")
+def delete_ignored_record(req: VolumePathReq):
+    """清除可恢复记录，仅保留扫描器跳过该册所需的路径。"""
+    with closing(db.connect()) as conn, conn:
+        conn.execute(
+            "UPDATE ignored_volumes SET record_deleted=1, folder_name=NULL, scan_root=NULL "
+            "WHERE folder_path=? AND record_deleted=0", (req.folder_path,))
     return {"ok": True}
 
 
@@ -438,7 +460,8 @@ def restore_volume(req: VolumePathReq):
 def list_ignored():
     with db.connect() as conn:
         rows = conn.execute(
-            "SELECT folder_path, folder_name, scan_root FROM ignored_volumes ORDER BY folder_name"
+            "SELECT folder_path, folder_name, scan_root FROM ignored_volumes "
+            "WHERE record_deleted=0 ORDER BY folder_name"
         ).fetchall()
         return [dict(r) for r in rows]
 

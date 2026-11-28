@@ -47,7 +47,7 @@ function openBtn(path, label, select) {
 }
 
 function bindActions() {
-  document.querySelectorAll(".actions").forEach(el => {
+  document.querySelectorAll("#ver-results .actions").forEach(el => {
     const p = el.dataset.path;
     if (el.dataset.folder) el.append(openBtn(p, "打开文件夹", false));
     else {
@@ -179,7 +179,7 @@ function detail() {
     <div class="card">
       <h3>${esc(g.drawing_no)} <span class="badge rev">${g.versions.length} 个版本</span>
         ${g.rev ? `<span class="badge">目录 REV ${esc(g.rev)}</span>` : ""}</h3>
-      <div>${esc(g.title || "")}</div>
+      <div>${esc(dmDrawingTitle(g.title))}</div>
       ${vers}
     </div>`;
   }).join("");

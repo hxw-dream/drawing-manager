@@ -70,7 +70,8 @@ CREATE TABLE IF NOT EXISTS folder_names (
 CREATE TABLE IF NOT EXISTS ignored_volumes (
     folder_path TEXT PRIMARY KEY,  -- 手动从索引移除的册（重扫跳过，可恢复）
     folder_name TEXT,
-    scan_root TEXT
+    scan_root TEXT,
+    record_deleted INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS parse_cache (
     ml_path TEXT PRIMARY KEY,     -- ML 文件绝对路径
@@ -133,6 +134,9 @@ def initialize():
             cols = {r[1] for r in conn.execute("PRAGMA table_info(volumes)")}
             if "scan_root" not in cols:  # 旧库升级
                 conn.execute("ALTER TABLE volumes ADD COLUMN scan_root TEXT")
+            ignored_cols = {r[1] for r in conn.execute("PRAGMA table_info(ignored_volumes)")}
+            if "record_deleted" not in ignored_cols:
+                conn.execute("ALTER TABLE ignored_volumes ADD COLUMN record_deleted INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 "INSERT OR IGNORE INTO projects(id, name, created_at) VALUES(1, '默认项目', ?)",
                 (time.time(),))

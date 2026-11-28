@@ -4,8 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>工程图纸文件管理</title>
-<script>if(localStorage.dm_theme==='dark')document.documentElement.classList.add('dark')</script>
-<link rel="stylesheet" href="style.css?v=12">
+<script src="common.js?v=15"></script>
+<meta name="dm-ui-version" content="23">
+<link rel="stylesheet" href="style.css?v=15">
 </head>
 <body>
 <main>
@@ -75,7 +76,16 @@
     <div id="inv-results"><div class="empty">加载中…</div></div>
   </section>
 </main>
-<script src="common.js?v=12"></script><script src="app.js?v=18"></script><script src="volumes.js?v=12"></script><script src="versions.js?v=10"></script><script src="inventory.js?v=7"></script>
+<dialog id="catalogReader" class="info-dialog catalog-dialog" aria-labelledby="readerTitle">
+  <div class="dialog-head"><h2 id="readerTitle">整册目录</h2><form method="dialog"><button autofocus>返回搜索结果</button></form></div>
+  <p id="readerStatus" class="meta" role="status"></p>
+  <div id="readerTable" class="reader-table"></div>
+</dialog>
+<dialog id="runtimeDialog" class="info-dialog" aria-labelledby="runtimeTitle">
+  <div class="dialog-head"><h2 id="runtimeTitle">运行信息</h2><form method="dialog"><button autofocus>关闭</button></form></div>
+  <div id="runtimeData" aria-live="polite"></div>
+</dialog>
+<script src="app.js?v=21"></script><script src="volumes.js?v=14"></script><script src="versions.js?v=12"></script><script src="inventory.js?v=8"></script>
 <script src="projects.js?v=3"></script>
 <script>
   dmBindSidebar();
